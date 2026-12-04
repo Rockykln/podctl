@@ -62,13 +62,17 @@ pub async fn run(daemon: Arc<Daemon>) {
     let mut last_seen: Option<String> = None;
     let mut prev_connected = false;
     let mut aap = AapSupervisor::default();
+    let sound = Arc::new(audio::Watched::start());
     // A link that was already up when the daemon started is no new
     // connection; announcing it pops the bubble on every restart.
     let mut first_poll = true;
     loop {
         // BlueZ + PipeWire calls are sync subprocess work; park them on
         // a blocking thread so we don't stall the runtime if pactl is slow.
-        let refresh = tokio::task::spawn_blocking(snapshot_now).await.ok();
+        let sound = Arc::clone(&sound);
+        let refresh = tokio::task::spawn_blocking(move || snapshot_now(&sound))
+            .await
+            .ok();
         if let Some(snap) = refresh {
             let prev_addr_for_event = prev_addr.clone();
             let snap_addr = snap.address.clone();
@@ -404,7 +408,7 @@ fn backoff(fails: u32) -> Duration {
 
 /// Build a full DeviceState by querying BlueZ + PipeWire right now.
 /// Returns the default (everything empty) when no AirPods are paired.
-fn snapshot_now() -> podctl::DeviceState {
+fn snapshot_now(sound: &audio::Watched) -> podctl::DeviceState {
     let mut s = podctl::DeviceState::default();
     if let Some(dev) = bluez::primary_airpods() {
         s.address = Some(dev.address.clone());
@@ -416,7 +420,7 @@ fn snapshot_now() -> podctl::DeviceState {
         s.capabilities = Capabilities::default();
     }
     s.audio = match s.address.clone() {
-        Some(addr) => audio::snapshot(&addr),
+        Some(addr) => sound.snapshot(&addr),
         None => Default::default(),
     };
     s.updated_at = now_secs();
