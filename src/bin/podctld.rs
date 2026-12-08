@@ -27,8 +27,22 @@ Socket:    $XDG_RUNTIME_DIR/podctl.sock
 Log level: PODCTL_LOG (for instance PODCTL_LOG=debug)
 ";
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+// One worker per core is far more than a few local sockets need; the
+// blocking work (bluetoothctl, pactl, the AAP socket) has its own threads.
+const WORKERS: usize = 2;
+
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKERS)
+        .enable_all()
+        .build()
+}
+
+fn main() -> anyhow::Result<()> {
+    runtime()?.block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     if let Some(arg) = std::env::args().nth(1) {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -94,4 +108,15 @@ async fn main() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(podctl::socket_path());
     info!("podctld stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_runtime_keeps_two_workers_and_runs_tasks() {
+        let rt = super::runtime().expect("runtime");
+        assert_eq!(rt.metrics().num_workers(), super::WORKERS);
+        let n = rt.block_on(async { tokio::spawn(async { 7 }).await.expect("task") });
+        assert_eq!(n, 7);
+    }
 }
