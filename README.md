@@ -432,6 +432,14 @@ that streams `Event`s.
 - [x] AUR packages (`podctl-bin`, `podctl-git`)
 - [ ] deb and rpm packages
 
+## Thanks
+
+Thanks to everyone who has contributed so far. More help is welcome: patches,
+bug reports, and AAP captures from models that are not covered yet.
+
+[<img src="https://avatars.githubusercontent.com/u/13778370?s=56" width="56" height="56" alt="joakee"/>](https://github.com/joakee)
+[<img src="https://avatars.githubusercontent.com/u/170343369?s=56" width="56" height="56" alt="Berkayr"/>](https://github.com/Berkayr)
+
 ## License
 
 MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and
