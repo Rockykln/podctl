@@ -1,4 +1,8 @@
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::model::{AudioState, Profile};
 
@@ -322,12 +326,36 @@ pub fn set_latency_offset(card: &CardInfo, ms: i32) -> anyhow::Result<()> {
 }
 
 pub fn snapshot(addr: &str) -> AudioState {
-    let Some(sink) = sink_for(addr) else {
-        return AudioState::default();
+    read(addr, &mut pactl).0
+}
+
+/// What `snapshot` reports, and whether every `pactl` call it made went
+/// through. A failed call leaves a field empty, which looks the same as
+/// "no AirPods sink" — the flag is what tells the two apart.
+fn read(addr: &str, run: &mut dyn FnMut(&[&str]) -> anyhow::Result<String>) -> (AudioState, bool) {
+    let mut clean = true;
+    let mut ask = |args: &[&str]| match run(args) {
+        Ok(out) => Some(out),
+        Err(_) => {
+            clean = false;
+            None
+        }
     };
-    let card = card_for(addr);
-    let volume_percent = parse_sink_volume_percent(&sink.name);
-    let muted = parse_sink_mute(&sink.name);
+    let default = ask(&["get-default-sink"]).map(|d| d.trim().to_string());
+    let sink =
+        ask(&["list", "sinks", "short"]).and_then(|out| pick_sink(&out, addr, default.as_deref()));
+    let Some(sink) = sink else {
+        return (AudioState::default(), clean);
+    };
+    let target = format!("bluez_card.{}", addr.replace(':', "_"));
+    let mut card = ask(&["list", "cards"]).and_then(|out| parse_card_block(&out, &target));
+    if let Some(c) = card.as_mut()
+        && c.codec.is_none()
+    {
+        c.codec = ask(&["list", "sinks"]).and_then(|out| parse_sink_codec(&out, addr));
+    }
+    let volume_percent = ask(&["get-sink-volume", &sink.name]).and_then(|o| volume_percent(&o));
+    let muted = ask(&["get-sink-mute", &sink.name]).is_some_and(|o| o.contains("yes"));
     let (profile, codec, available) = match &card {
         Some(c) => (
             logical_profile(&c.active_profile),
@@ -336,7 +364,7 @@ pub fn snapshot(addr: &str) -> AudioState {
         ),
         None => (None, None, Vec::new()),
     };
-    AudioState {
+    let state = AudioState {
         volume_percent,
         muted,
         profile,
@@ -344,7 +372,8 @@ pub fn snapshot(addr: &str) -> AudioState {
         available_codecs: available,
         is_default_sink: sink.is_default,
         latency_offset_ms: 0,
-    }
+    };
+    (state, clean)
 }
 
 fn logical_profile(active: &str) -> Option<Profile> {
@@ -359,16 +388,9 @@ fn logical_profile(active: &str) -> Option<Profile> {
     }
 }
 
-fn parse_sink_volume_percent(name: &str) -> Option<u8> {
-    let out = pactl(&["get-sink-volume", name]).ok()?;
+fn volume_percent(out: &str) -> Option<u8> {
     let pct = out.split('%').next()?.rsplit([' ', '/']).next()?.trim();
     pct.parse::<u8>().ok().map(|v| v.min(150))
-}
-
-fn parse_sink_mute(name: &str) -> bool {
-    pactl(&["get-sink-mute", name])
-        .map(|s| s.contains("yes"))
-        .unwrap_or(false)
 }
 
 fn pactl(args: &[&str]) -> anyhow::Result<String> {
@@ -460,6 +482,193 @@ pub fn have_pactl() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// How long a cached snapshot is trusted without an event, in case one
+/// slipped through the gap while `pactl subscribe` was starting.
+const CACHE_MAX_AGE: Duration = Duration::from_secs(30);
+/// Wait before `pactl subscribe` is started again after it ended, and
+/// the longest that wait grows to when it keeps failing at once.
+const RESUBSCRIBE_WAIT: Duration = Duration::from_secs(5);
+const RESUBSCRIBE_MAX: Duration = Duration::from_secs(300);
+
+/// A line of `pactl subscribe` that can change what `snapshot` reports:
+/// a sink or a card came, changed or went, or the default moved.
+fn relevant_event(line: &str) -> bool {
+    let Some(what) = line.split(" on ").nth(1) else {
+        return false;
+    };
+    what.starts_with("sink #") || what.starts_with("card #") || what.starts_with("server")
+}
+
+/// Counts the audio events of one long-lived `pactl subscribe`.
+#[derive(Default)]
+struct Feed {
+    generation: AtomicU64,
+    alive: AtomicBool,
+    stop: AtomicBool,
+    child: Mutex<Option<Child>>,
+}
+
+impl Feed {
+    fn bump(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn child(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+        self.child.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ends the listener: the thread sees the pipe close and leaves.
+    fn shut_down(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(child) = self.child().as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    fn follow(
+        &self,
+        mut listener: impl FnMut() -> Command,
+        first_wait: Duration,
+        max_wait: Duration,
+        settled: Duration,
+    ) {
+        let mut wait = first_wait;
+        let mut warned = false;
+        while !self.stop.load(Ordering::SeqCst) {
+            let started = Instant::now();
+            let spawned = listener()
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn();
+            match spawned {
+                Ok(mut child) => {
+                    let out = child.stdout.take();
+                    *self.child() = Some(child);
+                    if self.stop.load(Ordering::SeqCst) {
+                        // Shut down between the check above and here.
+                        self.shut_down();
+                    }
+                    if let Some(out) = out {
+                        self.bump();
+                        self.alive.store(true, Ordering::SeqCst);
+                        // Bytes, not `lines()`: a name that is not UTF-8
+                        // must not end the listener.
+                        for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
+                            if relevant_event(&String::from_utf8_lossy(&line)) {
+                                self.bump();
+                            }
+                        }
+                    }
+                    self.alive.store(false, Ordering::SeqCst);
+                    if let Some(mut child) = self.child().take() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+                Err(e) if !warned => {
+                    warned = true;
+                    tracing::warn!("cannot run `pactl subscribe` ({e}) — polling instead");
+                }
+                Err(_) => {}
+            }
+            // A listener that held on for a while was fine; one that
+            // dies at once (no sound server, no `pactl`) is not worth a
+            // process every few seconds.
+            wait = if started.elapsed() > settled {
+                first_wait
+            } else {
+                (wait * 2).min(max_wait)
+            };
+            std::thread::sleep(wait);
+        }
+    }
+}
+
+struct Cached {
+    addr: String,
+    generation: u64,
+    at: Instant,
+    state: AudioState,
+}
+
+/// `snapshot` that asks `pactl` again only after the sound server said
+/// something changed. Polling every few seconds cost six `pactl`
+/// processes a time; this keeps one listening instead. Without a
+/// working `pactl subscribe` it reads every time, as `snapshot` does,
+/// and a read in which a `pactl` call failed is never kept.
+pub struct Watched {
+    feed: Arc<Feed>,
+    last: Mutex<Option<Cached>>,
+}
+
+impl Watched {
+    pub fn start() -> Self {
+        let feed = Arc::new(Feed::default());
+        let f = Arc::clone(&feed);
+        let spawned = std::thread::Builder::new()
+            .name("pactl-subscribe".into())
+            .spawn(move || {
+                f.follow(
+                    || {
+                        let mut c = Command::new("pactl");
+                        c.arg("subscribe");
+                        c
+                    },
+                    RESUBSCRIBE_WAIT,
+                    RESUBSCRIBE_MAX,
+                    CACHE_MAX_AGE,
+                )
+            });
+        if spawned.is_err() {
+            tracing::warn!("cannot start the audio listener — polling pactl instead");
+        }
+        Self {
+            feed,
+            last: Mutex::new(None),
+        }
+    }
+
+    pub fn snapshot(&self, addr: &str) -> AudioState {
+        self.snapshot_with(addr, Instant::now(), &mut pactl)
+    }
+
+    fn snapshot_with(
+        &self,
+        addr: &str,
+        now: Instant,
+        run: &mut dyn FnMut(&[&str]) -> anyhow::Result<String>,
+    ) -> AudioState {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        // Read before looking: an event that lands while `read` runs
+        // makes the next call read again.
+        let generation = self.feed.generation.load(Ordering::SeqCst);
+        if self.feed.alive.load(Ordering::SeqCst)
+            && let Some(c) = last.as_ref()
+            && c.addr == addr
+            && c.generation == generation
+            && now.saturating_duration_since(c.at) < CACHE_MAX_AGE
+        {
+            return c.state.clone();
+        }
+        let (state, clean) = read(addr, run);
+        *last = clean.then(|| Cached {
+            addr: addr.to_string(),
+            generation,
+            at: now,
+            state: state.clone(),
+        });
+        state
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.feed.shut_down();
+    }
 }
 
 #[cfg(test)]
@@ -598,5 +807,352 @@ Sink #43
         set_codec(&c, "SBC").expect("already running sbc");
         let err = set_codec(&c, "aac").expect_err("no aac here").to_string();
         assert!(err.contains("not available"), "{err}");
+    }
+
+    // `pactl` replaced by a table: each call is recorded, and the
+    // answers can be changed between calls.
+    struct Fake {
+        calls: std::cell::RefCell<Vec<String>>,
+        fail: std::cell::Cell<bool>,
+        volume: std::cell::Cell<u8>,
+        sinks: std::cell::RefCell<String>,
+    }
+
+    const ADDR: &str = "AA:BB:CC:DD:EE:01";
+    const SINK: &str =
+        "7\tbluez_output.AA_BB_CC_DD_EE_01.1\tPipeWire\ts16le 2ch 48000Hz\tRUNNING\n";
+    const CARD: &str = "Card #3\n\tName: bluez_card.AA_BB_CC_DD_EE_01\n\tActive Profile: a2dp-sink-aac\n\tProfiles:\n\t\ta2dp-sink-aac: A2DP (priority: 1)\n\t\toff: Off (priority: 0)\n";
+
+    impl Fake {
+        fn new(sinks: &str) -> Self {
+            Self {
+                calls: Default::default(),
+                fail: Default::default(),
+                volume: 50.into(),
+                sinks: sinks.to_string().into(),
+            }
+        }
+
+        fn run(&self, args: &[&str]) -> anyhow::Result<String> {
+            self.calls.borrow_mut().push(args.join(" "));
+            if self.fail.get() {
+                anyhow::bail!("Connection failure");
+            }
+            Ok(match args {
+                ["get-default-sink"] => "bluez_output.AA_BB_CC_DD_EE_01.1\n".into(),
+                ["list", "sinks", "short"] => self.sinks.borrow().clone(),
+                ["list", "cards"] => CARD.into(),
+                ["get-sink-volume", _] => format!(
+                    "Volume: front-left: 32768 /  {}% / -18.06 dB\n",
+                    self.volume.get()
+                ),
+                ["get-sink-mute", _] => "Mute: no\n".into(),
+                _ => String::new(),
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.calls.borrow().len()
+        }
+    }
+
+    fn watched() -> super::Watched {
+        let feed = std::sync::Arc::new(super::Feed::default());
+        feed.alive.store(true, std::sync::atomic::Ordering::SeqCst);
+        super::Watched {
+            feed,
+            last: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn at(w: &super::Watched, f: &Fake, t: std::time::Instant) -> crate::model::AudioState {
+        w.snapshot_with(ADDR, t, &mut |a| f.run(a))
+    }
+
+    #[test]
+    fn only_sink_card_and_server_events_count() {
+        use super::relevant_event as r;
+        assert!(r("Event 'change' on sink #7"));
+        assert!(r("Event 'new' on card #3"));
+        assert!(r("Event 'change' on server"));
+        assert!(!r("Event 'new' on sink-input #12"));
+        assert!(!r("Event 'change' on source #8"));
+        assert!(!r("Event 'change' on client #40"));
+        assert!(!r(""));
+    }
+
+    #[test]
+    fn read_matches_what_pactl_says() {
+        let f = Fake::new(SINK);
+        let (s, clean) = super::read(ADDR, &mut |a| f.run(a));
+        assert!(clean);
+        assert_eq!(s.volume_percent, Some(50));
+        assert!(s.is_default_sink && !s.muted);
+        assert_eq!(s.codec.as_deref(), Some("aac"));
+    }
+
+    #[test]
+    fn a_quiet_server_is_not_asked_again() {
+        let w = watched();
+        let f = Fake::new(SINK);
+        let t0 = std::time::Instant::now();
+        let a = at(&w, &f, t0);
+        let first = f.count();
+        assert!(first > 0);
+        for i in 1..=5 {
+            let b = at(&w, &f, t0 + std::time::Duration::from_secs(3 * i));
+            assert_eq!(a, b);
+        }
+        assert_eq!(f.count(), first, "no pactl call while nothing changes");
+    }
+
+    #[test]
+    fn an_old_entry_another_pair_or_no_listener_read_again() {
+        let t0 = std::time::Instant::now();
+        let f = Fake::new(SINK);
+        let w = watched();
+        at(&w, &f, t0);
+        let one = f.count();
+        at(&w, &f, t0 + super::CACHE_MAX_AGE);
+        assert_eq!(f.count(), 2 * one, "age");
+        w.snapshot_with("11:22:33:44:55:66", t0, &mut |a| f.run(a));
+        assert!(f.count() > 2 * one, "address");
+    }
+
+    #[test]
+    fn without_a_listener_every_call_reads() {
+        let f = Fake::new(SINK);
+        let w = watched();
+        w.feed
+            .alive
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        at(&w, &f, t0);
+        let one = f.count();
+        at(&w, &f, t0);
+        assert_eq!(f.count(), 2 * one);
+    }
+
+    #[test]
+    fn a_failed_read_is_not_kept() {
+        let w = watched();
+        let f = Fake::new(SINK);
+        let t0 = std::time::Instant::now();
+        f.fail.set(true);
+        let broken = at(&w, &f, t0);
+        assert_eq!(broken, crate::model::AudioState::default());
+        f.fail.set(false);
+        let ok = at(&w, &f, t0 + std::time::Duration::from_secs(3));
+        assert_eq!(ok.volume_percent, Some(50), "read again at the next poll");
+        let after = f.count();
+        at(&w, &f, t0 + std::time::Duration::from_secs(6));
+        assert_eq!(f.count(), after, "and the good read is kept");
+    }
+
+    #[test]
+    fn an_empty_list_and_a_sink_added_later() {
+        let w = watched();
+        let f = Fake::new("");
+        let t0 = std::time::Instant::now();
+        let none = at(&w, &f, t0);
+        assert_eq!(none, crate::model::AudioState::default());
+        let empty_reads = f.count();
+        at(&w, &f, t0 + std::time::Duration::from_secs(3));
+        assert_eq!(f.count(), empty_reads, "a clean empty read is kept");
+        *f.sinks.borrow_mut() = SINK.into();
+        w.feed.bump();
+        let now = at(&w, &f, t0 + std::time::Duration::from_secs(6));
+        assert_eq!(now.volume_percent, Some(50));
+    }
+
+    #[test]
+    fn a_burst_of_events_costs_one_read() {
+        let w = watched();
+        let f = Fake::new(SINK);
+        let t0 = std::time::Instant::now();
+        at(&w, &f, t0);
+        let one = f.count();
+        for _ in 0..200 {
+            w.feed.bump();
+        }
+        at(&w, &f, t0 + std::time::Duration::from_secs(3));
+        assert_eq!(f.count(), 2 * one);
+        at(&w, &f, t0 + std::time::Duration::from_secs(6));
+        assert_eq!(f.count(), 2 * one);
+    }
+
+    fn sh(script: &str) -> impl FnMut() -> std::process::Command {
+        let script = script.to_string();
+        move || {
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c").arg(&script);
+            c
+        }
+    }
+
+    fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ok() {
+            assert!(std::time::Instant::now() < end, "timed out: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn ms(n: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(n)
+    }
+
+    #[test]
+    fn the_listener_counts_events_and_is_killed_on_shutdown() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let pidfile = std::env::temp_dir().join(format!("podctl-feed-{}", std::process::id()));
+        let script = format!(
+            "echo $$ > {}; printf \"Event 'change' on sink #1\\nEvent 'new' on sink-input #2\\n\\377\\nEvent 'change' on card #3\\n\"; exec sleep 60",
+            pidfile.display()
+        );
+        let feed = std::sync::Arc::new(super::Feed::default());
+        let f = std::sync::Arc::clone(&feed);
+        let t = std::thread::spawn(move || f.follow(sh(&script), ms(10), ms(50), ms(5000)));
+        // Start-up bump, then the sink and the card event; the
+        // sink-input line and the byte that is not UTF-8 add nothing.
+        until("two events", || feed.generation.load(SeqCst) == 3);
+        assert!(feed.alive.load(SeqCst));
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+        feed.shut_down();
+        t.join().unwrap();
+        assert!(!feed.alive.load(SeqCst));
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the subscribe process is gone"
+        );
+        let _ = std::fs::remove_file(pidfile);
+    }
+
+    #[test]
+    fn a_listener_that_dies_is_started_again_with_a_growing_wait() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let log = std::env::temp_dir().join(format!("podctl-runs-{}", std::process::id()));
+        let script = format!(
+            "echo run >> {}; echo \"Event 'change' on server\"",
+            log.display()
+        );
+        let feed = std::sync::Arc::new(super::Feed::default());
+        let f = std::sync::Arc::clone(&feed);
+        let t = std::thread::spawn(move || f.follow(sh(&script), ms(50), ms(200), ms(5000)));
+        let runs = || std::fs::read_to_string(&log).map_or(0, |s| s.lines().count());
+        until("a restart", || runs() >= 3);
+        assert!(feed.generation.load(SeqCst) >= 4, "every start is an event");
+        std::thread::sleep(ms(600));
+        feed.shut_down();
+        t.join().unwrap();
+        // 50 ms flat would have been about 14 runs by now.
+        assert!(runs() <= 8, "{} runs", runs());
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[test]
+    fn polling_recovers_to_event_driven_snapshots() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst, mpsc};
+        use std::time::{Duration, Instant};
+
+        let w = super::Watched {
+            feed: Arc::new(super::Feed::default()),
+            last: Mutex::new(None),
+        };
+        let feed = Arc::clone(&w.feed);
+        let (reader, mut events) = std::io::pipe().unwrap();
+        // Keep the fake subscriber alive on this pipe so the test controls when the event arrives.
+        let script = format!(
+            r#"{{ IFS= read -r event && printf '%s\n' "$event"; IFS= read -r stop; }} < /proc/{}/fd/{}"#,
+            std::process::id(),
+            reader.as_raw_fd()
+        );
+        let (retry_ready, wait_for_retry) = mpsc::channel();
+        let (allow_retry, retry_gate) = mpsc::channel();
+        let listener = std::thread::spawn(move || {
+            let _reader = reader;
+            let mut first = true;
+            let mut subscribe = sh(&script);
+            feed.follow(
+                || {
+                    if std::mem::take(&mut first) {
+                        return std::process::Command::new("/dev/null/pactl");
+                    }
+                    retry_ready.send(()).unwrap();
+                    retry_gate.recv_timeout(Duration::from_secs(2)).unwrap();
+                    subscribe()
+                },
+                ms(5),
+                ms(10),
+                ms(5000),
+            );
+        });
+
+        wait_for_retry.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!w.feed.alive.load(SeqCst));
+        assert_eq!(w.feed.generation.load(SeqCst), 0);
+        let f = Fake::new(SINK);
+        let t0 = Instant::now();
+        let poll = |secs| at(&w, &f, t0 + Duration::from_secs(secs)).volume_percent;
+
+        assert_eq!(poll(0), Some(50));
+        let full_read = f.calls.take();
+        assert_eq!(full_read.len(), 5);
+        f.volume.set(40);
+        assert_eq!(poll(3), Some(40));
+        assert_eq!(f.calls.take(), full_read);
+
+        f.volume.set(60);
+        allow_retry.send(()).unwrap();
+        until("the subscriber is ready", || w.feed.alive.load(SeqCst));
+        assert_eq!(w.feed.generation.load(SeqCst), 1);
+        assert_eq!(poll(6), Some(60));
+        assert_eq!(f.calls.take(), full_read);
+        assert_eq!(poll(9), Some(60));
+        assert_eq!(f.count(), 0);
+
+        f.volume.set(70);
+        writeln!(events, "Event 'change' on sink #7").unwrap();
+        until("the sink event arrives", || {
+            w.feed.generation.load(SeqCst) == 2
+        });
+        assert_eq!(poll(12), Some(70));
+        assert_eq!(f.calls.take(), full_read);
+
+        // A change with no event stays cached until 30 seconds after the last full read.
+        f.volume.set(80);
+        assert_eq!(poll(41), Some(70));
+        assert_eq!(f.count(), 0);
+        assert_eq!(poll(42), Some(80));
+        assert_eq!(f.calls.take(), full_read);
+
+        drop(w);
+        listener.join().unwrap();
+    }
+
+    #[test]
+    fn a_missing_pactl_leaves_the_listener_down_and_reads_polling() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let feed = std::sync::Arc::new(super::Feed::default());
+        let f = std::sync::Arc::clone(&feed);
+        let t = std::thread::spawn(move || {
+            f.follow(
+                || std::process::Command::new("podctl-no-such-pactl"),
+                ms(10),
+                ms(20),
+                ms(5000),
+            )
+        });
+        std::thread::sleep(ms(100));
+        assert!(!feed.alive.load(SeqCst));
+        assert_eq!(feed.generation.load(SeqCst), 0);
+        feed.shut_down();
+        t.join().unwrap();
     }
 }
