@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use zbus::{Connection, MatchRule, MessageStream, OwnedVariant, Proxy};
 
-use podctl::{Event, ble, keys};
+use podctl::{Event, ble, bluez, keys};
 
 use super::Daemon;
 
@@ -66,7 +66,15 @@ async fn scan_until_inactive(
     };
 
     let conn = Connection::system().await?;
-    let adapter = Proxy::new(&conn, BLUEZ, "/org/bluez/hci0", "org.bluez.Adapter1").await?;
+    let path = tokio::task::spawn_blocking(bluez::adapter_path)
+        .await
+        .ok()
+        .flatten();
+    let Some(path) = path else {
+        warn!("no bluetooth adapter found — not listening for the case");
+        return Ok(());
+    };
+    let adapter = Proxy::new(&conn, BLUEZ, path, "org.bluez.Adapter1").await?;
     let mut filter: HashMap<&str, zbus::Variant> = HashMap::new();
     filter.insert("Transport", "le".into());
     filter.insert("DuplicateData", true.into());

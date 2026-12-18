@@ -246,6 +246,13 @@ pub fn set_alias(addr: &str, alias: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// D-Bus path of the adapter podctl works on. `PODCTL_ADAPTER` pins
+/// one; otherwise it is the first the kernel lists, which on a machine
+/// with a second adapter need not be `hci0`.
+pub fn adapter_path() -> Option<String> {
+    first_adapter().map(|a| format!("/org/bluez/{a}"))
+}
+
 fn first_adapter() -> Option<String> {
     // Multi-adapter override: `PODCTL_ADAPTER=hci1` pins the adapter
     // regardless of enumeration order. Empty value behaves like unset.

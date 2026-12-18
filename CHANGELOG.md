@@ -3,6 +3,33 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **`podctl unpair` takes an address.** Without one it still forgets the
+  pair the daemon is on; with one it forgets that pair, connected or
+  not, which is what you want with two pairs paired.
+- **`merge_close_levels` in `popup.toml`.** The bubble reads both buds
+  out as one ring while they are within five points of each other, the
+  way the phone does. A pair that wears evenly then never shows its two
+  numbers; `false` always reads them out as L and R.
+
+### Changed
+- The media task reads the audio state through the same listener as the
+  rest of the daemon. It used to ask `pactl` itself on every poll, which
+  was twenty processes a minute past the listener that exists to avoid
+  them. Measured on a connected pair: 32 `pactl` calls a minute before,
+  12 to 18 after.
+- The case bubble finds the Bluetooth adapter instead of assuming
+  `hci0`, so it also listens on a machine whose first adapter is
+  another one (`PODCTL_ADAPTER` still pins it).
+
+### Fixed
+- The daemon says in the log why it left the music alone — which bud
+  came out, whether the buds were the output, whether something had
+  already paused it. Every one of those paths used to be silent, which
+  is why the filter-chain bug in 0.5.2 took so long to find.
+
 ## [0.5.2] - 2026-12-18
 
 ### Fixed
