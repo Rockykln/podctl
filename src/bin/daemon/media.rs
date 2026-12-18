@@ -782,8 +782,15 @@ fn resume_settle(since_pause: Option<Duration>) -> Duration {
     }
 }
 
+/// Whether what plays would come out of the buds. Being the default
+/// sink is the plain case; a filter chain (EasyEffects and the like)
+/// holds that place itself and feeds the buds behind it, so a sink
+/// that is running counts as well.
 async fn airpods_are_output<H: Host>(host: &H, addr: &str) -> bool {
-    host.sink(addr).await.is_some_and(|s| s.is_default)
+    if host.sink(addr).await.is_some_and(|s| s.is_default) {
+        return true;
+    }
+    host.sink_running(addr).await.unwrap_or(false)
 }
 
 async fn wait_for_airpods_output<H: Host>(host: &H, addr: &str) -> bool {
@@ -1289,6 +1296,28 @@ mod timing {
         speech(&m, 7);
         after(RESTORE_HOLD.as_millis() as u64 + 3000).await;
         assert_eq!(vol(&m), 100, "not the level the recovery had reached");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_filter_chain_in_front_of_the_buds_still_pauses() {
+        let m = playing().await;
+        m.host.w().default = false;
+        ears(&m, ear(In, In), ear(In, OutOfEar));
+        after(600).await;
+        assert_eq!(status(&m), "Paused");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn music_on_another_output_is_left_alone() {
+        let m = playing().await;
+        {
+            let mut w = m.host.w();
+            w.default = false;
+            w.running = false;
+        }
+        ears(&m, ear(In, In), ear(In, OutOfEar));
+        after(600).await;
+        assert_eq!(status(&m), "Playing");
     }
 
     #[tokio::test(start_paused = true)]
