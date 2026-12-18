@@ -3,6 +3,22 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-18
+
+### Fixed
+- **Taking a bud out pauses the music again when the sound runs through
+  a filter such as EasyEffects.** podctl asked only whether the AirPods
+  were the default output. A filter chain holds that place itself and
+  feeds the buds behind it, so podctl read the music as playing
+  somewhere else and left it running. A running AirPods sink now counts
+  as well.
+
+### Changed
+- The daemon reads the audio state when the sound server reports a
+  change, instead of starting up to six `pactl` processes every three
+  seconds.
+- The daemon runs two worker threads instead of one per CPU core.
+
 ## [0.5.1] - 2026-11-28
 
 ### Changed
