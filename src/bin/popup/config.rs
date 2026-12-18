@@ -105,6 +105,11 @@ pub struct Config {
     /// the compositor on Wayland; on X11 the monitor under the pointer,
     /// then the RandR primary.
     pub output: Option<String>,
+    /// One reading for both buds while they are within a few points of
+    /// each other, the way the phone shows it. `false` always reads them
+    /// out as L and R, which on a pair that wears evenly is the only way
+    /// to ever see the two numbers.
+    pub merge_close_levels: bool,
 }
 
 impl Default for Config {
@@ -119,6 +124,7 @@ impl Default for Config {
             // on a bubble that now opens with the lid.
             duration_ms: 5500,
             output: None,
+            merge_close_levels: true,
         }
     }
 }
@@ -156,6 +162,9 @@ fn from_text(text: &str) -> Config {
         && !v.is_empty()
     {
         cfg.output = Some(v.clone());
+    }
+    if let Some(v) = kv.get("merge_close_levels").and_then(|s| parse_bool(s)) {
+        cfg.merge_close_levels = v;
     }
     cfg
 }

@@ -52,6 +52,9 @@ pub struct Snapshot {
     pub left: Pod,
     pub right: Pod,
     pub case: Pod,
+    /// Read both buds out as one while they are close, as the phone
+    /// does. Off, they are always L and R. From `popup.toml`.
+    pub merge_levels: bool,
 }
 
 impl Snapshot {
@@ -104,7 +107,7 @@ impl Snapshot {
             MaxC => ("AirPods Max (USB-C)", Some(NoiseCancellation), pod(41, true), none, none),
             Max2 => ("AirPods Max 2", Some(Adaptive), pod(88, false), none, none),
         };
-        Snapshot { name: name.into(), art, connected: true, mode, left, right, case }
+        Snapshot { name: name.into(), art, connected: true, mode, left, right, case, merge_levels: true }
     }
 }
 
@@ -332,7 +335,7 @@ fn faded(c: Color, alpha: f32) -> Color {
 pub fn readout_pods(snap: &Snapshot) -> Vec<Pod> {
     if snap.art.is_max() {
         vec![snap.left]
-    } else if let Some(both) = merged(snap.left, snap.right) {
+    } else if let Some(both) = merged(snap.left, snap.right, snap.merge_levels) {
         vec![both, snap.case]
     } else {
         vec![snap.left, snap.right, snap.case]
@@ -371,7 +374,7 @@ pub fn draw_readouts(
         return;
     }
     let (l, r) = (snap.left, snap.right);
-    if let Some(both) = merged(l, r) {
+    if let Some(both) = merged(l, r, snap.merge_levels) {
         readout(pm, pal, s, ca, base, None, both, g(0, both));
         readout(pm, pal, s, cb, base, None, snap.case, g(1, snap.case));
     } else {
@@ -413,13 +416,17 @@ pub fn draw_part(pm: &mut Pixmap, snap: &Snapshot, pal: &Pal, s: f32, part: Part
 }
 
 /// One value for both buds when they are within 5 points and charge
-/// alike; the lower one is shown.
-fn merged(l: Pod, r: Pod) -> Option<Pod> {
+/// alike; the lower one is shown. `merge` off keeps them apart — two
+/// buds without a level stay one reading either way, because two empty
+/// rings say nothing twice.
+fn merged(l: Pod, r: Pod, merge: bool) -> Option<Pod> {
     match (l.level, r.level) {
-        (Some(a), Some(b)) if a.abs_diff(b) <= 5 && l.charging == r.charging => Some(Pod {
-            level: Some(a.min(b)),
-            charging: l.charging,
-        }),
+        (Some(a), Some(b)) if merge && a.abs_diff(b) <= 5 && l.charging == r.charging => {
+            Some(Pod {
+                level: Some(a.min(b)),
+                charging: l.charging,
+            })
+        }
         (None, None) => Some(Pod {
             level: None,
             charging: l.charging,
@@ -738,14 +745,35 @@ mod tests {
             level: Some(l),
             charging: false,
         };
-        assert_eq!(merged(p(82), p(79)).and_then(|m| m.level), Some(79));
-        assert_eq!(merged(p(82), p(70)), None);
+        assert_eq!(merged(p(82), p(79), true).and_then(|m| m.level), Some(79));
+        assert_eq!(merged(p(82), p(70), true), None);
         let charging = Pod {
             level: Some(80),
             charging: true,
         };
-        assert_eq!(merged(p(80), charging), None, "one charges, one does not");
-        assert_eq!(merged(p(80), Pod::default()), None);
+        assert_eq!(
+            merged(p(80), charging, true),
+            None,
+            "one charges, one does not"
+        );
+        assert_eq!(merged(p(80), Pod::default(), true), None);
+    }
+
+    /// `merge_close_levels = false`: a pair that wears evenly would
+    /// otherwise never show its two numbers.
+    #[test]
+    fn the_merge_can_be_switched_off() {
+        let p = |l| Pod {
+            level: Some(l),
+            charging: false,
+        };
+        assert_eq!(merged(p(82), p(79), false), None, "kept apart");
+        // Two buds with no level at all stay one reading either way.
+        assert!(merged(Pod::default(), Pod::default(), false).is_some());
+        let mut snap = Snapshot::sample_for(Art::Pro3);
+        assert_eq!(readout_pods(&snap).len(), 2, "merged: buds and case");
+        snap.merge_levels = false;
+        assert_eq!(readout_pods(&snap).len(), 3, "L, R and case");
     }
 
     #[test]

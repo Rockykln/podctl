@@ -191,11 +191,17 @@ theme       = "auto"    # auto (desktop style) | dark | light
 motion      = "auto"    # auto (desktop setting) | full | reduced
 duration_ms = 5500      # time on screen, 500 … 60000
 output      = ""        # monitor to show on, e.g. "eDP-1"
+merge_close_levels = true   # one reading for both buds while they are close
 ```
 
 `duration_ms` counts the hold only; the bubble rises in over 0.76 s and
 fades out over 0.22 s on top. Out-of-range values are clamped rather than
 rejected.
+
+`merge_close_levels` is how the phone reads the buds out: one ring for
+both while they are within five points of each other and charge alike,
+showing the lower one. A pair that wears evenly then never shows its two
+numbers, so `false` always reads them out as L and R.
 
 On Wayland `output` names the monitor as the compositor does (as in
 `kscreen-doctor -o` or `wlr-randr`); without it the compositor picks,

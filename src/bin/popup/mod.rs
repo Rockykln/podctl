@@ -170,7 +170,7 @@ async fn run() -> ExitCode {
     let render = thread::spawn(move || render_loop(rx, &pick, &dark, &calm, hold));
 
     tokio::select! {
-        _ = watch(&tx, visible) => {}
+        _ = watch(&tx, visible, cfg.merge_close_levels) => {}
         _ = await_term() => {}
     }
 
@@ -1030,13 +1030,14 @@ fn ms_since(t0: Instant) -> f32 {
     t0.elapsed().as_secs_f32() * 1000.0
 }
 
-async fn watch(tx: &Sender<Cmd>, visible: Duration) {
+async fn watch(tx: &Sender<Cmd>, visible: Duration, merge_levels: bool) {
     let mut snap = Snapshot::sample();
     snap.connected = false;
     snap.mode = None;
     snap.left = Pod::default();
     snap.right = Pod::default();
     snap.case = Pod::default();
+    snap.merge_levels = merge_levels;
 
     let mut backoff = BACKOFF_INITIAL_MS;
     let mut shown_until: Option<Instant> = None;
@@ -1739,6 +1740,7 @@ mod tests {
                 level: Some(64),
                 charging: true,
             },
+            merge_levels: true,
         }
     }
 
