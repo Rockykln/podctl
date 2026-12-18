@@ -31,7 +31,8 @@ pub fn dispatch(req: &Request) -> Response {
         Request::Connect => bt_connect(),
         Request::Disconnect => bt_disconnect(),
         Request::Pair { address, yes } => bt_pair(address.clone(), *yes),
-        Request::Unpair => bt_unpair(),
+        Request::Unpair => bt_unpair(None),
+        Request::UnpairDevice { address } => bt_unpair(Some(address)),
         Request::List => bt_list(),
         Request::SetAutoConnect { on } => bt_auto(*on),
         Request::Rename { name } => bt_rename(name),
@@ -222,11 +223,15 @@ fn bt_pair(address: Option<String>, yes: bool) -> Response {
     }
 }
 
-fn bt_unpair() -> Response {
-    let Some(dev) = bluez::primary_airpods() else {
-        return Response::err("nothing to unpair.");
+fn bt_unpair(address: Option<&str>) -> Response {
+    let addr = match address {
+        Some(a) => a.to_string(),
+        None => match bluez::primary_airpods() {
+            Some(dev) => dev.address,
+            None => return Response::err("nothing to unpair."),
+        },
     };
-    match bluez::unpair(&dev.address) {
+    match bluez::unpair(&addr) {
         Ok(()) => Response::ok_done(),
         Err(e) => bt_err(e.to_string()),
     }

@@ -521,7 +521,12 @@ fn parse_verb(verb: &str, rest: &[String]) -> Result<Request, CliError> {
                 .map(|a| a.to_uppercase()),
             yes: rest.iter().any(|a| a == "--yes" || a == "-y"),
         },
-        "unpair" | "forget" => Request::Unpair,
+        "unpair" | "forget" => match rest.iter().find(|a| !a.starts_with('-')) {
+            Some(address) => Request::UnpairDevice {
+                address: address.to_uppercase(),
+            },
+            None => Request::Unpair,
+        },
         "list" | "ls" => Request::List,
         "auto-connect" | "auto" => Request::SetAutoConnect {
             on: parse_on_off(rest, verb)?,
@@ -930,6 +935,24 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod tests {
+    use super::Request;
+
+    /// Without an address `unpair` stays the request it always was, so
+    /// an older daemon still understands it; with one it is the new
+    /// request, and the address is upper-cased the way BlueZ writes it.
+    #[test]
+    fn unpair_takes_an_address_or_the_pair_in_use() {
+        assert!(matches!(
+            super::parse_verb("unpair", &[]),
+            Ok(Request::Unpair)
+        ));
+        let one = ["aa:bb:cc:dd:ee:01".to_string()];
+        match super::parse_verb("forget", &one) {
+            Ok(Request::UnpairDevice { address }) => assert_eq!(address, "AA:BB:CC:DD:EE:01"),
+            other => panic!("expected UnpairDevice, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_daemon_error_names_the_command() {
         assert_eq!(

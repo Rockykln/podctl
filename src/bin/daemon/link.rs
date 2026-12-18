@@ -499,15 +499,22 @@ pub async fn bt_pair(_daemon: &Daemon, address: Option<String>, yes: bool) -> Re
     }
 }
 
-pub async fn bt_unpair(daemon: &Daemon) -> Response {
-    let Some(addr) = daemon.state.read().await.address.clone() else {
+/// Without an address: the pair the daemon is on. With one: that pair,
+/// which may be a second pair the daemon is not watching — then the
+/// state it holds is about the other pair and has to stay.
+pub async fn bt_unpair(daemon: &Daemon, address: Option<String>) -> Response {
+    let known = daemon.state.read().await.address.clone();
+    let Some(addr) = address.or(known.clone()) else {
         return Response::err("nothing to unpair.");
     };
+    let ours = known.as_deref() == Some(addr.as_str());
     match tokio::task::spawn_blocking(move || bluez::unpair(&addr)).await {
         Ok(Ok(())) => {
-            let mut s = daemon.state.write().await;
-            *s = podctl::DeviceState::default();
-            Daemon::touch(&mut s);
+            if ours {
+                let mut s = daemon.state.write().await;
+                *s = podctl::DeviceState::default();
+                Daemon::touch(&mut s);
+            }
             Response::ok_done()
         }
         Ok(Err(e)) => Response::err_code(bluez::error_code_for(&e.to_string()), format!("{e}")),

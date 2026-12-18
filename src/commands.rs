@@ -173,7 +173,7 @@ pub const COMMANDS: &[Cmd] = &[
     cmd!("disconnect", &["dc"], BLUETOOTH, &[], &[], "drop the link", Ready),
     cmd!("pair", &[], BLUETOOTH, &[opt("address", &[])], "[--yes]", &["--yes", "-y"],
         "pair AirPods in pairing mode", Ready),
-    cmd!("unpair", &["forget"], BLUETOOTH, &[], &[], "remove the pairing", Ready),
+    cmd!("unpair", &["forget"], BLUETOOTH, &[opt("address", &[])], &[], "remove the pairing", Ready),
     cmd!("list", &["ls"], BLUETOOTH, &[], &[], "every paired AirPods", Ready),
     cmd!("auto-connect", &["auto"], BLUETOOTH, &[req("on|off", ON_OFF)], &[],
         "BlueZ trusted flag", Ready),

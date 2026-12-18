@@ -92,6 +92,12 @@ pub enum Request {
         yes: bool,
     },
     Unpair,
+    /// Unpair this address rather than the pair the daemon is on. Its
+    /// own command, so the shape of `Unpair` stays as it was: a daemon
+    /// that does not know it answers "malformed request".
+    UnpairDevice {
+        address: String,
+    },
     List,
     SetAutoConnect {
         on: bool,

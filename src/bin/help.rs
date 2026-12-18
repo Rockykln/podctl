@@ -361,10 +361,13 @@ const UNPAIR: &str = "\
 podctl unpair — forget the AirPods
 
 Removes the BlueZ pairing. To use the AirPods again you'll need to pair
-fresh.
+fresh. Without an address it takes the pair the daemon is on, which with
+two pairs paired is whichever is connected; an address picks one.
+`podctl list` shows them.
 
     podctl unpair
     podctl forget
+    podctl unpair AA:BB:CC:DD:EE:FF # that pair, connected or not
 ";
 
 const LIST: &str = "\

@@ -115,8 +115,11 @@ else's. A list of candidates exits 64; AirPods paired already are
 named as such. An adapter that is not pairable is made pairable for
 the moment, and pair fails when BlueZ kept no key.
 .TP
-.B unpair, forget
+.BI "unpair, forget " [address]
 Forget the pairing; the AirPods have to be paired fresh afterwards.
+Without an address it takes the pair the daemon is on, which with two
+pairs paired is whichever is connected; an address picks one, connected
+or not.
 .TP
 .B list, ls
 List paired AirPods on this adapter.
