@@ -62,7 +62,7 @@ pub async fn run(daemon: Arc<Daemon>) {
     let mut last_seen: Option<String> = None;
     let mut prev_connected = false;
     let mut aap = AapSupervisor::default();
-    let sound = Arc::new(audio::Watched::start());
+    let sound = Arc::clone(&daemon.sound);
     // A link that was already up when the daemon started is no new
     // connection; announcing it pops the bubble on every restart.
     let mut first_poll = true;
@@ -156,7 +156,12 @@ pub async fn run(daemon: Arc<Daemon>) {
                         last_seen = Some(addr.clone());
                         prev_connected = s.connected;
                         if s.connected {
-                            bluez::remember_primary(addr);
+                            // Reads and may write a file; off the runtime
+                            // like every other BlueZ call here.
+                            let addr = addr.clone();
+                            let _ =
+                                tokio::task::spawn_blocking(move || bluez::remember_primary(&addr))
+                                    .await;
                         }
                         if s.connected && !first_poll {
                             // A duck from a session that was cut short

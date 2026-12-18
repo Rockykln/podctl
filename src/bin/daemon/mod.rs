@@ -66,6 +66,9 @@ pub struct Daemon {
     /// that will actually draw a bubble for `Event::ShowPopup`.
     popup_listeners: AtomicUsize,
     media: media::Media,
+    /// One `pactl subscribe` for the whole daemon: the link task reads
+    /// the state through it, and so does the media task.
+    sound: Arc<podctl::audio::Watched>,
     /// Rung by the AAP thread when it exits, so the link task looks at
     /// BlueZ right away instead of at its next poll.
     link_wake: tokio::sync::Notify,
@@ -85,6 +88,7 @@ pub struct Daemon {
 impl Daemon {
     pub fn new() -> Self {
         let (tx, _rx) = broadcast::channel(EVENT_BUS_CAPACITY);
+        let sound = Arc::new(podctl::audio::Watched::start());
         Self {
             // Ear detection and the mic mode are ours to remember: the
             // Pro 2 keep them out of their settings dump, so `status`
@@ -97,7 +101,8 @@ impl Daemon {
             aap_stream: RwLock::new(None),
             last_resubscribe: Mutex::new(None),
             popup_listeners: AtomicUsize::new(0),
-            media: media::Media::default(),
+            media: media::Media::new(media::System::new(Arc::clone(&sound))),
+            sound,
             link_wake: tokio::sync::Notify::new(),
             resync: tokio::sync::watch::Sender::new(0),
             polled: tokio::sync::watch::Sender::new(false),

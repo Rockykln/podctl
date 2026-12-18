@@ -77,7 +77,6 @@ const DUCK_WATCHDOG: Duration = Duration::from_secs(30);
 pub trait Host: Send + Sync {
     fn sink(&self, addr: &str) -> impl Future<Output = Option<SinkInfo>> + Send;
     /// Whether the sink carries audio, `None` without one.
-    fn sink_running(&self, addr: &str) -> impl Future<Output = Option<bool>> + Send;
     fn volume(&self, addr: &str) -> impl Future<Output = Option<u8>> + Send;
     fn set_volume_tenths(&self, sink: &SinkInfo, tenths: u16) -> impl Future<Output = bool> + Send;
     /// Level of what plays, before the sink volume; takes `MEASURE`.
@@ -130,6 +129,14 @@ struct Inner {
 }
 
 impl<H: Host> Media<H> {
+    pub fn new(host: H) -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+            speech: Arc::new(AtomicU64::new(0)),
+            host,
+        }
+    }
+
     /// Told by the link task on every poll, so the audio calls act on
     /// the right device even across a reconnect.
     pub async fn set_address(&self, addr: Option<String>) {
@@ -155,16 +162,26 @@ impl<H: Host> Media<H> {
             inner.paused_by_link = false;
         }
         match ear_action(prev, now, !inner.paused.is_empty(), inner.resume_at_count) {
-            EarAction::Nothing => return,
+            EarAction::Nothing => {
+                debug!(before, after, "ear change with nothing to do");
+                return;
+            }
             EarAction::Pause => {
                 let Some(addr) = inner.addr.clone() else {
+                    debug!("a bud came out before the address was known");
                     return;
                 };
                 if !airpods_are_output(&self.host, &addr).await {
+                    debug!(
+                        before,
+                        after, "a bud came out, but the buds are not the output"
+                    );
                     return;
                 }
                 let paused = inner.pause_playing(&self.host).await;
-                if !paused.is_empty() {
+                if paused.is_empty() {
+                    debug!(before, after, "a bud came out with no player playing");
+                } else {
                     info!(players = ?paused, before, after, "paused on ear removal");
                     inner.paused = paused;
                     inner.paused_by_link = false;
@@ -179,7 +196,12 @@ impl<H: Host> Media<H> {
         drop(inner);
         tokio::time::sleep(settle).await;
         let mut inner = self.inner.lock().await;
-        if inner.ear_gen != my_gen || inner.paused.is_empty() {
+        if inner.ear_gen != my_gen {
+            debug!("a newer ear change overtook this resume");
+            return;
+        }
+        if inner.paused.is_empty() {
+            debug!("buds back in, but nothing of ours was paused");
             return;
         }
         let window = if inner.paused_by_link {
@@ -317,9 +339,19 @@ impl<H: Host> Media<H> {
         let mut inner = self.inner.lock().await;
         inner.restore_volume(&self.host, &self.speech).await;
         let Some((at, names)) = inner.last_playing.take() else {
+            debug!("link dropped with nothing playing through the buds");
             return;
         };
-        if at.elapsed() > PLAYING_FRESH || !inner.paused.is_empty() {
+        if !inner.paused.is_empty() {
+            debug!(players = ?inner.paused, "link dropped, but we had paused already");
+            return;
+        }
+        if at.elapsed() > PLAYING_FRESH {
+            debug!(
+                ago_ms = at.elapsed().as_millis(),
+                players = ?names,
+                "link dropped, but the last playback is too old to go by"
+            );
             return;
         }
         info!(players = ?names, "link dropped while playing — resuming once a bud is back in");
@@ -457,7 +489,7 @@ impl Inner {
     /// `None` while the buds have no sink to look at.
     async fn playing_players<H: Host>(&mut self, host: &H) -> Option<Vec<String>> {
         let addr = self.addr.clone()?;
-        if !host.sink_running(&addr).await? {
+        if !host.sink(&addr).await?.running {
             return Some(Vec::new());
         }
         let mut names = Vec::new();
@@ -482,7 +514,7 @@ impl Inner {
         let Some(addr) = self.addr.clone() else {
             return false;
         };
-        if host.sink_running(&addr).await != Some(true) {
+        if !host.sink(&addr).await.is_some_and(|s| s.running) {
             return false;
         }
         for name in host.players().await {
@@ -558,12 +590,33 @@ impl Inner {
 
 /// The real thing: `pactl` and `pw-record`, MPRIS on the session bus,
 /// and the note in `$XDG_STATE_HOME`.
-#[derive(Default)]
 pub struct System {
     conn: Mutex<Option<Connection>>,
+    /// The daemon's audio listener. Asking it costs no `pactl` process
+    /// while the sound server has reported nothing new.
+    sound: Arc<audio::Watched>,
 }
 
 impl System {
+    pub fn new(sound: Arc<audio::Watched>) -> Self {
+        Self {
+            conn: Mutex::new(None),
+            sound,
+        }
+    }
+}
+
+impl System {
+    /// The last state of the sound server. A read that has to ask
+    /// `pactl` blocks, so it runs off the runtime.
+    async fn reading(&self, addr: &str) -> audio::Reading {
+        let sound = Arc::clone(&self.sound);
+        let addr = addr.to_string();
+        tokio::task::spawn_blocking(move || sound.reading(&addr))
+            .await
+            .unwrap_or_default()
+    }
+
     async fn connection(&self) -> Option<Connection> {
         let mut conn = self.conn.lock().await;
         if conn.is_none() {
@@ -581,19 +634,7 @@ impl System {
 
 impl Host for System {
     async fn sink(&self, addr: &str) -> Option<SinkInfo> {
-        let addr = addr.to_string();
-        tokio::task::spawn_blocking(move || audio::sink_for(&addr))
-            .await
-            .ok()
-            .flatten()
-    }
-
-    async fn sink_running(&self, addr: &str) -> Option<bool> {
-        let addr = addr.to_string();
-        tokio::task::spawn_blocking(move || audio::sink_state_for(&addr))
-            .await
-            .ok()
-            .flatten()
+        self.reading(addr).await.sink
     }
 
     async fn volume(&self, addr: &str) -> Option<u8> {
@@ -787,10 +828,9 @@ fn resume_settle(since_pause: Option<Duration>) -> Duration {
 /// holds that place itself and feeds the buds behind it, so a sink
 /// that is running counts as well.
 async fn airpods_are_output<H: Host>(host: &H, addr: &str) -> bool {
-    if host.sink(addr).await.is_some_and(|s| s.is_default) {
-        return true;
-    }
-    host.sink_running(addr).await.unwrap_or(false)
+    host.sink(addr)
+        .await
+        .is_some_and(|s| s.is_default || s.running)
 }
 
 async fn wait_for_airpods_output<H: Host>(host: &H, addr: &str) -> bool {
@@ -1078,12 +1118,8 @@ mod timing {
                 address: addr.into(),
                 id: 1,
                 is_default: w.default,
+                running: w.running,
             })
-        }
-
-        async fn sink_running(&self, _addr: &str) -> Option<bool> {
-            let w = self.w();
-            w.sink.then_some(w.running)
         }
 
         async fn volume(&self, _addr: &str) -> Option<u8> {

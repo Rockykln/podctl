@@ -12,6 +12,18 @@ pub struct SinkInfo {
     pub address: String,
     pub id: u32,
     pub is_default: bool,
+    /// PipeWire reports `RUNNING` while the sink carries audio; idle
+    /// and suspended sinks carry none.
+    pub running: bool,
+}
+
+/// What one read of the sound server found. `state` is what `snapshot`
+/// reports; the sink and its running flag come out of the same
+/// `pactl list sinks short` and used to be fetched again on their own.
+#[derive(Clone, Debug, Default)]
+pub struct Reading {
+    pub state: AudioState,
+    pub sink: Option<SinkInfo>,
 }
 
 #[derive(Clone, Debug)]
@@ -41,45 +53,23 @@ pub fn sink_for(addr: &str) -> Option<SinkInfo> {
 fn pick_sink(out: &str, addr: &str, default: Option<&str>) -> Option<SinkInfo> {
     let want = bluez_prefix("bluez_output", addr);
     for line in out.lines() {
-        let mut cols = line.split('\t');
-        let Some(id) = cols.next().and_then(|c| c.parse::<u32>().ok()) else {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let Some(id) = cols.first().and_then(|c| c.parse::<u32>().ok()) else {
             continue;
         };
-        let name = cols.next()?.to_string();
+        let name = cols.get(1)?.to_string();
         if !name.starts_with(&want) {
             continue;
         }
-        let is_default = default == Some(name.as_str());
         return Some(SinkInfo {
-            name,
+            name: name.clone(),
             address: addr.to_string(),
             id,
-            is_default,
+            is_default: default == Some(name.as_str()),
+            running: cols.last() == Some(&"RUNNING"),
         });
     }
     None
-}
-
-/// Whether that device's sink is actually playing something right now
-/// (PipeWire reports `RUNNING`; idle and suspended sinks carry no audio).
-pub fn sink_running_for(addr: &str) -> bool {
-    sink_state_for(addr) == Some(true)
-}
-
-/// Whether the device's sink is running, or `None` without one.
-pub fn sink_state_for(addr: &str) -> Option<bool> {
-    let out = pactl(&["list", "sinks", "short"]).ok()?;
-    sink_state(&out, addr)
-}
-
-fn sink_state(out: &str, addr: &str) -> Option<bool> {
-    let want = bluez_prefix("bluez_output", addr);
-    out.lines().find_map(|l| {
-        let cols: Vec<&str> = l.split('\t').collect();
-        cols.get(1)
-            .is_some_and(|n| n.starts_with(&want))
-            .then(|| cols.last() == Some(&"RUNNING"))
-    })
 }
 
 /// The card of the device at `addr`. Looked up by name rather than
@@ -326,13 +316,13 @@ pub fn set_latency_offset(card: &CardInfo, ms: i32) -> anyhow::Result<()> {
 }
 
 pub fn snapshot(addr: &str) -> AudioState {
-    read(addr, &mut pactl).0
+    read(addr, &mut pactl).0.state
 }
 
 /// What `snapshot` reports, and whether every `pactl` call it made went
 /// through. A failed call leaves a field empty, which looks the same as
 /// "no AirPods sink" — the flag is what tells the two apart.
-fn read(addr: &str, run: &mut dyn FnMut(&[&str]) -> anyhow::Result<String>) -> (AudioState, bool) {
+fn read(addr: &str, run: &mut dyn FnMut(&[&str]) -> anyhow::Result<String>) -> (Reading, bool) {
     let mut clean = true;
     let mut ask = |args: &[&str]| match run(args) {
         Ok(out) => Some(out),
@@ -342,10 +332,11 @@ fn read(addr: &str, run: &mut dyn FnMut(&[&str]) -> anyhow::Result<String>) -> (
         }
     };
     let default = ask(&["get-default-sink"]).map(|d| d.trim().to_string());
-    let sink =
-        ask(&["list", "sinks", "short"]).and_then(|out| pick_sink(&out, addr, default.as_deref()));
+    let sink = ask(&["list", "sinks", "short"])
+        .as_deref()
+        .and_then(|out| pick_sink(out, addr, default.as_deref()));
     let Some(sink) = sink else {
-        return (AudioState::default(), clean);
+        return (Reading::default(), clean);
     };
     let target = format!("bluez_card.{}", addr.replace(':', "_"));
     let mut card = ask(&["list", "cards"]).and_then(|out| parse_card_block(&out, &target));
@@ -373,7 +364,11 @@ fn read(addr: &str, run: &mut dyn FnMut(&[&str]) -> anyhow::Result<String>) -> (
         is_default_sink: sink.is_default,
         latency_offset_ms: 0,
     };
-    (state, clean)
+    let reading = Reading {
+        state,
+        sink: Some(sink),
+    };
+    (reading, clean)
 }
 
 fn logical_profile(active: &str) -> Option<Profile> {
@@ -592,7 +587,7 @@ struct Cached {
     addr: String,
     generation: u64,
     at: Instant,
-    state: AudioState,
+    reading: Reading,
 }
 
 /// `snapshot` that asks `pactl` again only after the sound server said
@@ -633,15 +628,21 @@ impl Watched {
     }
 
     pub fn snapshot(&self, addr: &str) -> AudioState {
-        self.snapshot_with(addr, Instant::now(), &mut pactl)
+        self.reading(addr).state
     }
 
-    fn snapshot_with(
+    /// The whole last read, sink and running flag included, so a caller
+    /// that only wants those does not start `pactl` of its own.
+    pub fn reading(&self, addr: &str) -> Reading {
+        self.reading_with(addr, Instant::now(), &mut pactl)
+    }
+
+    fn reading_with(
         &self,
         addr: &str,
         now: Instant,
         run: &mut dyn FnMut(&[&str]) -> anyhow::Result<String>,
-    ) -> AudioState {
+    ) -> Reading {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         // Read before looking: an event that lands while `read` runs
         // makes the next call read again.
@@ -652,16 +653,16 @@ impl Watched {
             && c.generation == generation
             && now.saturating_duration_since(c.at) < CACHE_MAX_AGE
         {
-            return c.state.clone();
+            return c.reading.clone();
         }
-        let (state, clean) = read(addr, run);
+        let (reading, clean) = read(addr, run);
         *last = clean.then(|| Cached {
             addr: addr.to_string(),
             generation,
             at: now,
-            state: state.clone(),
+            reading: reading.clone(),
         });
-        state
+        reading
     }
 }
 
@@ -675,7 +676,7 @@ impl Drop for Watched {
 mod tests {
     use super::{
         CardInfo, available_codecs, error_code_for, nothing_to_act_on, parse_sink_codec, pick_sink,
-        set_codec, sink_state,
+        set_codec,
     };
     use crate::ipc::ErrorCode;
 
@@ -706,7 +707,7 @@ mod tests {
     /// what made taking the first `bluez_output.*` send the volume,
     /// the profile and the ducking to the speaker.
     const SINKS: &str = "\
-42\tbluez_output.FF_EE_DD_CC_BB_AA.1\tPipeWire\ts16le 2ch 44100Hz\tRUNNING
+42\tbluez_output.AA_BB_CC_DD_EE_02.1\tPipeWire\ts16le 2ch 44100Hz\tRUNNING
 43\tbluez_output.AA_BB_CC_DD_EE_01.1\tPipeWire\ts16le 2ch 44100Hz\tIDLE
 44\talsa_output.pci-0000_00_1f.3.analog-stereo\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED";
 
@@ -724,7 +725,7 @@ mod tests {
         let default = Some("bluez_output.AA_BB_CC_DD_EE_01.1");
         let s = pick_sink(SINKS, "AA:BB:CC:DD:EE:01", default).expect("AirPods sink");
         assert!(s.is_default);
-        let other = pick_sink(SINKS, "FF:EE:DD:CC:BB:AA", default).expect("speaker sink");
+        let other = pick_sink(SINKS, "AA:BB:CC:DD:EE:02", default).expect("speaker sink");
         assert!(!other.is_default);
     }
 
@@ -732,9 +733,10 @@ mod tests {
     /// and lower whatever it found first.
     #[test]
     fn running_is_per_device() {
-        assert_eq!(sink_state(SINKS, "FF:EE:DD:CC:BB:AA"), Some(true));
-        assert_eq!(sink_state(SINKS, "AA:BB:CC:DD:EE:01"), Some(false));
-        assert_eq!(sink_state(SINKS, "11:22:33:44:55:66"), None);
+        let running = |addr| pick_sink(SINKS, addr, None).map(|s| s.running);
+        assert_eq!(running("AA:BB:CC:DD:EE:02"), Some(true));
+        assert_eq!(running("AA:BB:CC:DD:EE:01"), Some(false));
+        assert_eq!(running("11:22:33:44:55:66"), None);
     }
 
     /// WirePlumber has named the sink `.a2dp-sink` and `.1` over the
@@ -749,7 +751,7 @@ mod tests {
     const SINK_DETAIL: &str = "\
 Sink #42
 \tState: RUNNING
-\tName: bluez_output.FF_EE_DD_CC_BB_AA.1
+\tName: bluez_output.AA_BB_CC_DD_EE_02.1
 \tDescription: Speaker
 \tProperties:
 \t\tapi.bluez5.codec = \"aac\"
@@ -772,7 +774,7 @@ Sink #43
             Some("sbc")
         );
         assert_eq!(
-            parse_sink_codec(SINK_DETAIL, "FF:EE:DD:CC:BB:AA").as_deref(),
+            parse_sink_codec(SINK_DETAIL, "AA:BB:CC:DD:EE:02").as_deref(),
             Some("aac")
         );
         assert!(parse_sink_codec(SINK_DETAIL, "11:22:33:44:55:66").is_none());
@@ -866,7 +868,7 @@ Sink #43
     }
 
     fn at(w: &super::Watched, f: &Fake, t: std::time::Instant) -> crate::model::AudioState {
-        w.snapshot_with(ADDR, t, &mut |a| f.run(a))
+        w.reading_with(ADDR, t, &mut |a| f.run(a)).state
     }
 
     #[test]
@@ -884,11 +886,54 @@ Sink #43
     #[test]
     fn read_matches_what_pactl_says() {
         let f = Fake::new(SINK);
-        let (s, clean) = super::read(ADDR, &mut |a| f.run(a));
+        let (r, clean) = super::read(ADDR, &mut |a| f.run(a));
         assert!(clean);
-        assert_eq!(s.volume_percent, Some(50));
-        assert!(s.is_default_sink && !s.muted);
-        assert_eq!(s.codec.as_deref(), Some("aac"));
+        assert_eq!(r.state.volume_percent, Some(50));
+        assert!(r.state.is_default_sink && !r.state.muted);
+        assert_eq!(r.state.codec.as_deref(), Some("aac"));
+        // The sink and its running flag come out of the same read.
+        let sink = r.sink.expect("a sink");
+        assert_eq!(sink.id, 7);
+        assert!(sink.running);
+    }
+
+    /// The media task used to ask `pactl` itself for this, once per
+    /// poll, which is what the listener is there to avoid.
+    #[test]
+    fn the_sink_and_its_running_flag_come_from_the_cache() {
+        let w = watched();
+        let f = Fake::new(SINK);
+        let t0 = std::time::Instant::now();
+        let first = w.reading_with(ADDR, t0, &mut |a| f.run(a));
+        assert!(first.sink.as_ref().is_some_and(|s| s.running));
+        let reads = f.count();
+        for i in 1..=5 {
+            let again = w.reading_with(ADDR, t0 + std::time::Duration::from_secs(i), &mut |a| {
+                f.run(a)
+            });
+            let sink = again.sink.expect("a sink");
+            assert!(sink.running);
+            assert_eq!(Some(sink.name), first.sink.clone().map(|s| s.name));
+        }
+        assert_eq!(f.count(), reads, "no pactl call for the sink alone");
+        // An idle sink is reported as such, not as "no sink".
+        *f.sinks.borrow_mut() =
+            "7\tbluez_output.AA_BB_CC_DD_EE_01.1\tPipeWire\ts16le 2ch 48000Hz\tIDLE\n".into();
+        w.feed.bump();
+        let idle = w.reading_with(ADDR, t0 + std::time::Duration::from_secs(6), &mut |a| {
+            f.run(a)
+        });
+        assert!(idle.sink.is_some_and(|s| !s.running));
+    }
+
+    /// Without a sink there is nothing to ask about, and a clean read
+    /// that found none is still a clean read.
+    #[test]
+    fn an_absent_sink_is_not_an_idle_one() {
+        let f = Fake::new("");
+        let (r, clean) = super::read(ADDR, &mut |a| f.run(a));
+        assert!(clean);
+        assert!(r.sink.is_none());
     }
 
     #[test]
@@ -915,7 +960,7 @@ Sink #43
         let one = f.count();
         at(&w, &f, t0 + super::CACHE_MAX_AGE);
         assert_eq!(f.count(), 2 * one, "age");
-        w.snapshot_with("11:22:33:44:55:66", t0, &mut |a| f.run(a));
+        w.reading_with("11:22:33:44:55:66", t0, &mut |a| f.run(a));
         assert!(f.count() > 2 * one, "address");
     }
 
